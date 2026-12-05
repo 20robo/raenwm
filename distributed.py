@@ -74,10 +74,7 @@ def init_distributed(port=37124, rank_and_world_size=(None, None)):
             world_size = int(os.environ['SLURM_NTASKS'])
             rank = int(os.environ['SLURM_PROCID'])
             gpu = rank % torch.cuda.device_count()
-            if 'HOSTNAME' in os.environ:
-                os.environ['MASTER_ADDR'] = os.environ['HOSTNAME']
-            else:
-                os.environ['MASTER_ADDR'] = '127.0.0.1'
+            os.environ.setdefault('MASTER_ADDR', os.environ.get('HOSTNAME', '127.0.0.1'))
         except Exception:
             logger.info('SLURM vars not set')
     
@@ -124,7 +121,8 @@ class SmoothedValue(object):
         """
         if not is_dist_avail_and_initialized():
             return
-        t = torch.tensor([self.count, self.total], dtype=torch.float64, device='cuda')
+        device = 'cuda' if dist.get_backend() == 'nccl' else 'cpu'
+        t = torch.tensor([self.count, self.total], dtype=torch.float64, device=device)
         dist.barrier()
         dist.all_reduce(t)
         t = t.tolist()

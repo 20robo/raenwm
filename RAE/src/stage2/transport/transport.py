@@ -5,6 +5,7 @@ import logging
 from scipy.optimize import linear_sum_assignment
 
 import enum
+import math
 
 from . import path
 from .utils import EasyDict, log_state, mean_flat
@@ -134,6 +135,7 @@ class Transport:
         reverse=False, 
         eval=False,
         last_step_size=0.0,
+        t1_override: float = None,
     ):
         t0 = 0
         t1 = 1 - 1 / 1000
@@ -148,6 +150,11 @@ class Transport:
             t0 = eps if (diffusion_form == "SBDM" and sde) or self.model_type != ModelType.VELOCITY else 0
             t1 = 1 - eps if (not sde or last_step_size == 0) else 1 - last_step_size
         
+        if t1_override is not None:
+            if not math.isfinite(t1_override) or not t0 < t1_override <= 1.0:
+                raise ValueError(f"t1_override must be finite and in ({t0}, 1], got {t1_override}")
+            t1 = t1_override
+
         if reverse:
             t0, t1 = 1 - t0, 1 - t1
 
@@ -429,6 +436,7 @@ class Sampler:
         atol=1e-6,
         rtol=1e-3,
         reverse=False,
+        t1_override: float = None,
     ):
         """returns a sampling function with given ODE settings
         Args:
@@ -439,6 +447,7 @@ class Sampler:
         - atol: absolute error tolerance for the solver
         - rtol: relative error tolerance for the solver
         - reverse: whether solving the ODE in reverse (data to noise); default to False
+        - t1_override: override the integration endpoint before time reversal and shifting
         """
         if reverse:
             drift = lambda x, t, model, **kwargs: self.drift(x, th.ones_like(t) * (1 - t), model, **kwargs)
@@ -452,7 +461,27 @@ class Sampler:
             eval=True,
             reverse=reverse,
             last_step_size=0.0,
+            t1_override=t1_override,
         )
+        if self.transport.model_type in (ModelType.NOISE, ModelType.SCORE):
+            # Compute the times seen by the path after the ODE's FP32 grid and shift.
+            ts = 1 - th.linspace(t0, t1, max(int(num_steps), 2), dtype=th.float32)
+            shift = self.transport.time_dist_shift
+            ts = shift * ts / (1 + (shift - 1) * ts)
+            endpoints = ts[[0, -1]]
+            if reverse:
+                endpoints = 1 - endpoints
+            path_sampler = self.transport.path_sampler
+            sigma, _ = path_sampler.compute_sigma_t(endpoints)
+            valid = (endpoints > 0) & (endpoints <= 1) & (sigma > 0) & th.isfinite(sigma)
+            if not isinstance(path_sampler, path.VPCPlan):
+                # Linear and GVP drift also divide by the data coefficient, zero at t=1.
+                valid &= endpoints < 1
+            if not valid.all().item():
+                raise ValueError(
+                    f"Effective FP32 ODE endpoints {endpoints.tolist()} are singular for NOISE/SCORE models; "
+                    "use an interior sampling interval or ModelType.VELOCITY"
+                )
 
         _ode = ode(
             drift=drift,
