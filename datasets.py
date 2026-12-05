@@ -15,9 +15,7 @@ from PIL import Image
 from typing import Tuple
 import yaml
 import pickle
-import tempfile
 import tqdm
-import torch.distributed as dist
 from torch.utils.data import Dataset
 from misc import angle_difference, get_data_path, get_delta_np, normalize_data, to_local_coords
 
@@ -85,31 +83,17 @@ class BaseDataset(Dataset):
             print(f"****** Using a predefined evaluation index... {predefined_index}******")
             with open(predefined_index, "rb") as f:
                 self.index_to_data = pickle.load(f)
-            return
-
-        index_to_data_path = os.path.join(
-            self.data_split_folder,
-            f"dataset_dist_{self.min_dist_cat}_to_{self.max_dist_cat}_n{self.context_size}"
-            f"_len_traj_pred_{self.len_traj_pred}_traj_stride_{self.traj_stride}.pkl",
-        )
-        distributed = dist.is_available() and dist.is_initialized()
-        if (not distributed or dist.get_rank() == 0) and not os.path.exists(index_to_data_path):
-            print(f"Building index, saving to {index_to_data_path} ...")
-            index = self._build_index()
-            fd, tmp_path = tempfile.mkstemp(suffix=".tmp", dir=self.data_split_folder)
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    pickle.dump(index, f)
-                os.replace(tmp_path, index_to_data_path)
-            finally:
-                if os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
-
-        if distributed:
-            dist.barrier()
-        print(f"Loading cached index from {index_to_data_path}")
-        with open(index_to_data_path, "rb") as f:
-            self.index_to_data, self.goals_index = pickle.load(f)
+                return
+        else:
+            print("****** Evaluating from NON PREDEFINED index... ******")
+            index_to_data_path = os.path.join(
+                self.data_split_folder,
+                f"dataset_dist_{self.min_dist_cat}_to_{self.max_dist_cat}_n{self.context_size}_len_traj_pred_{self.len_traj_pred}.pkl",
+            )
+            
+            self.index_to_data, self.goals_index = self._build_index()
+            with open(index_to_data_path, "wb") as f:
+                pickle.dump((self.index_to_data, self.goals_index), f)
 
     def _build_index(self, use_tqdm: bool = False):
         """
@@ -198,11 +182,9 @@ class TrainingDataset(BaseDataset):
         normalize: bool = True,
         predefined_index: list = None,
         goals_per_obs: int = 1,
-        near_future_goal_trick: bool = False,
     ):
         super().__init__(data_folder, data_split_folder, dataset_name, image_size, min_dist_cat, max_dist_cat,
             len_traj_pred, traj_stride, context_size, transform, traj_names, normalize, predefined_index, goals_per_obs)
-        self.near_future_goal_trick = near_future_goal_trick
 
 
     def __getitem__(self, i: int) -> Tuple[torch.Tensor]:
@@ -214,15 +196,8 @@ class TrainingDataset(BaseDataset):
             allowed = [o for o in range(min_goal_dist, max_goal_dist + 1) if o != 0]
             if len(allowed) == 0:
                 allowed = [0]
-            near_future = [o for o in allowed if 1 <= o <= 8]
-            if self.near_future_goal_trick and near_future and int(self.goals_per_obs) > 1:
-                forced = np.random.choice(near_future, size=1)
-                rest_size = int(self.goals_per_obs) - 1
-                others = np.random.choice(allowed, size=rest_size, replace=len(allowed) < rest_size)
-                goal_offset = np.concatenate([forced, others]).astype('int64')
-            else:
-                replace = len(allowed) < int(self.goals_per_obs)
-                goal_offset = np.random.choice(allowed, size=int(self.goals_per_obs), replace=replace).astype('int64')
+            replace = len(allowed) < int(self.goals_per_obs)
+            goal_offset = np.random.choice(allowed, size=int(self.goals_per_obs), replace=replace).astype('int64')
 
             goal_time = (curr_time + goal_offset).astype('int')
             rel_time = (goal_offset).astype('float')/(128.)
@@ -291,7 +266,7 @@ class EvalDataset(BaseDataset):
             delta = get_delta_np(actions)
 
             return (
-                torch.tensor([i], dtype=torch.int64),
+                torch.tensor([i], dtype=torch.float32), # for logging purposes
                 torch.as_tensor(obs_image, dtype=torch.float32),
                 torch.as_tensor(pred_image, dtype=torch.float32),
                 torch.as_tensor(delta, dtype=torch.float32),
@@ -346,7 +321,7 @@ class TrajectoryEvalDataset(BaseDataset):
             actions, goal_pos = self._compute_actions(curr_traj_data, curr_time, np.array([goal_time]))
 
             return (
-                torch.tensor([i], dtype=torch.int64),
+                torch.tensor([i], dtype=torch.float32), # for logging purposes
                 torch.as_tensor(obs_image, dtype=torch.float32),
                 torch.as_tensor(goal_image, dtype=torch.float32),
                 torch.as_tensor(actions, dtype=torch.float32),

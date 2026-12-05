@@ -1,7 +1,12 @@
+from operator import truediv
+import sys
 import os
+
+import os
+import sys
 import json
+import pickle
 import argparse
-import traceback
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -76,12 +81,8 @@ class DepthConsistencyMetric(torch.nn.Module):
             img1 = img1.to(device=self.device, dtype=torch.float32)
 
             input_size = (384, 384)
-            in0 = F.interpolate(
-                img0, size=input_size, mode="bicubic", align_corners=False, antialias=True,
-            ).clamp(0.0, 1.0)
-            in1 = F.interpolate(
-                img1, size=input_size, mode="bicubic", align_corners=False, antialias=True,
-            ).clamp(0.0, 1.0)
+            in0 = F.interpolate(img0, size=input_size, mode="bicubic", align_corners=False,antialias=True)
+            in1 = F.interpolate(img1, size=input_size, mode="bicubic", align_corners=False,antialias=True)
 
             mean = self.mean.to(device=in0.device, dtype=in0.dtype)
             std = self.std.to(device=in0.device, dtype=in0.dtype)
@@ -174,24 +175,32 @@ def get_loss_fn(loss_fn_type, secs, device):
     else:
         raise NotImplementedError
 
-def _sync_fid_metrics(fid_metrics, secs):
+def _sync_fid_metrics(fid_metrics, secs, device="cuda"):
     if not dist.is_dist_avail_and_initialized():
         return fid_metrics
 
-    # FID state contains additive feature sums, covariance sums and counts.
-    for sec in secs:
-        metric = fid_metrics[sec]
-        state = metric.state_dict()
-        for value in state.values():
-            torch_dist.all_reduce(value)
-        metric.load_state_dict(state)
+    secs_list = [int(s) for s in list(secs)]
 
-    return fid_metrics
+    serialized = pickle.dumps(fid_metrics)
+    gathered = [None] * dist.get_world_size()
+
+    torch_dist.barrier()
+    torch_dist.all_gather_object(gathered, serialized)
+
+    final = {s: FrechetInceptionDistance(feature_dim=2048).to(device) for s in secs_list}
+    for ser in gathered:
+        curr = pickle.loads(ser)
+        for s in secs_list:
+            final[s].merge_state([curr[s]])
+
+    return final
 
 
-def evaluate(args, dataset_name, eval_type, metric_logger, loss_fns, gt_dir, exp_dir, secs, rollout_fps, device="cuda"):
+def evaluate(args, dataset_name, eval_type, metric_logger, loss_fns, gt_dir, exp_dir, secs, rollout_fps):
     (lpips_fn, dreamsim_fn, fid_fn, dino_fn, depth_fn) = loss_fns
-    use_fid = not bool(getattr(args, "disable_fid", False))
+    use_fid = True
+    if fid_fn is None:
+        fid_fn = get_loss_fn('fid', secs, device='cuda')
 
     gt_eps = _list_episode_dirs(gt_dir)
     exp_eps = _list_episode_dirs(exp_dir)
@@ -226,11 +235,21 @@ def evaluate(args, dataset_name, eval_type, metric_logger, loss_fns, gt_dir, exp
     if len(eps) == 0:
         raise ValueError(f"No matched episodes under gt_dir={gt_dir} and exp_dir={exp_dir}")
 
+    world_size = dist.get_world_size()
+    global_rank = dist.get_rank()
+    if world_size > 1:
+        eps = eps[global_rank::world_size]
+    if len(eps) == 0:
+        return
+
     if eval_type == 'rollout':
         eval_name = f'rollout_{rollout_fps}fps'
-        sample_ep_dir = os.path.join(gt_dir, eps[0])
+        valid_eps = [ep for ep in eps if os.path.isdir(os.path.join(gt_dir, ep))]
+        if len(valid_eps) == 0:
+            return
+        sample_ep_dir = os.path.join(gt_dir, valid_eps[0])
         frame_files = [f for f in os.listdir(sample_ep_dir) if f.endswith('.png')]
-        max_idx = max((int(os.path.splitext(f)[0]) for f in frame_files), default=-1)
+        max_idx = max(int(os.path.splitext(f)[0]) for f in frame_files)
         rollout_last_idx = getattr(args, "rollout_last_idx", None)
         if rollout_last_idx is not None:
             try:
@@ -238,43 +257,22 @@ def evaluate(args, dataset_name, eval_type, metric_logger, loss_fns, gt_dir, exp
             except Exception:
                 pass
         max_frames = max_idx + 1
-        if max_frames <= 0:
-            raise ValueError("Rollout evaluation requires at least one frame")
 
         if rollout_fps == 1:
             image_idxs = np.arange(0, max_frames)
             secs = image_idxs.copy()
         else:
-            stride = getattr(args, 'rollout_eval_stride', 4)
-            if stride <= 0:
-                raise ValueError("rollout_eval_stride must be positive")
-            first = np.arange(0, min(stride, max_frames))
-            every_n = np.arange(stride, max_frames, stride)
+            first = np.arange(0, min(4, max_frames))
+            every4 = np.arange(4, max_frames, 4)
             last = np.array([max_frames - 1])
-            image_idxs = np.unique(np.concatenate([first, every_n, last]))
+            image_idxs = np.unique(np.concatenate([first, every4, last]))
             secs = image_idxs.copy()
 
+        fid_fn = get_loss_fn('fid', secs, device='cuda')
     elif eval_type == 'time':
         eval_name = eval_type
         image_idxs = secs.copy()
-
-    if use_fid and (fid_fn is None or eval_type == 'rollout'):
-        fid_fn = get_loss_fn('fid', secs, device=device)
-
-    scorers = {"lpips": lpips_fn, "dreamsim": dreamsim_fn, "dino": dino_fn, "depth_l1": depth_fn}
-    meter_names = {}
-    metric_logger.add_meter("total_pairs", dist.SmoothedValue())
-    for sec in secs:
-        tag = f'frame{sec}' if eval_type == 'rollout' else f'{sec}s'
-        meter_names[sec] = {
-            name: f'{dataset_name}_{eval_name}_{name}_{tag}' for name in scorers
-        }
-        if use_fid:
-            meter_names[sec]["fid"] = f'{dataset_name}_{eval_name}_fid_{tag}'
-        for name in meter_names[sec].values():
-            metric_logger.add_meter(name, dist.SmoothedValue())
-
-    eps = eps[dist.get_rank()::dist.get_world_size()]
+        
     total_pairs = 0
     for batch_start in tqdm(
         range(0, len(eps), args.batch_size),
@@ -330,46 +328,54 @@ def evaluate(args, dataset_name, eval_type, metric_logger, loss_fns, gt_dir, exp
             if len(gt_batch[sec]) == 0:
                 continue
 
-            sec_gt_batch = torch.cat(gt_batch[sec], dim=0).to(device, non_blocking=True)
-            sec_exp_batch = torch.cat(exp_batch[sec], dim=0).to(device, non_blocking=True)
+            sec_gt_batch = torch.cat(gt_batch[sec], dim=0).to('cuda', non_blocking=True)
+            sec_exp_batch = torch.cat(exp_batch[sec], dim=0).to('cuda', non_blocking=True)
 
             if sec_exp_batch.shape[-2:] != sec_gt_batch.shape[-2:]:
-                sec_exp_batch = F.interpolate(
-                    sec_exp_batch, size=sec_gt_batch.shape[-2:], mode="bicubic",
-                    align_corners=False, antialias=True,
-                ).clamp(0.0, 1.0)
+                sec_exp_batch = F.interpolate(sec_exp_batch, size=sec_gt_batch.shape[-2:], mode="bicubic", align_corners=False,antialias=True)
 
             n = int(sec_gt_batch.shape[0])
             if n <= 0:
                 continue
 
-            for name, scorer in scorers.items():
-                value = scorer(sec_gt_batch, sec_exp_batch).item()
-                metric_logger.meters[meter_names[sec][name]].update(value, n=n)
+            lpips_val = float(lpips_fn(sec_gt_batch, sec_exp_batch).detach().cpu().item())
+            dreamsim_val = float(dreamsim_fn(sec_gt_batch, sec_exp_batch).detach().cpu().item())
+            dino_val = float(dino_fn(sec_gt_batch, sec_exp_batch).detach().cpu().item())
+            depth_val = float(depth_fn(sec_gt_batch, sec_exp_batch).detach().cpu().item())
 
-            if use_fid:
-                fid_fn[sec].update(images=sec_gt_batch, is_real=True)
-                fid_fn[sec].update(images=sec_exp_batch, is_real=False)
+            if eval_type == 'rollout':
+                tag = f'frame{sec}'
+            else:
+                tag = f'{sec}s'
 
-    metric_logger.meters["total_pairs"].update(1, n=total_pairs)
-    if use_fid:
-        fid_fn = _sync_fid_metrics(fid_fn, secs)
-        if dist.is_main_process():
-            for sec in secs:
-                metric = fid_fn[sec]
-                # FID's sample covariance requires at least two pairs.
-                if metric.num_real_images >= 2 and metric.num_fake_images >= 2:
-                    metric_logger.meters[meter_names[sec]["fid"]].update(metric.compute().item())
+            metric_logger.meters[f'{dataset_name}_{eval_name}_lpips_{tag}'].update(lpips_val, n=n)
+            metric_logger.meters[f'{dataset_name}_{eval_name}_dreamsim_{tag}'].update(dreamsim_val, n=n)
+            metric_logger.meters[f'{dataset_name}_{eval_name}_dino_{tag}'].update(dino_val, n=n)
+            metric_logger.meters[f'{dataset_name}_{eval_name}_depth_l1_{tag}'].update(depth_val, n=n)
+
+            fid_gt = sec_gt_batch.clamp(0.0, 1.0)
+            fid_exp = sec_exp_batch.clamp(0.0, 1.0)
+
+            if fid_fn is not None:
+                fid_fn[sec].update(images=fid_gt, is_real=True)
+                fid_fn[sec].update(images=fid_exp, is_real=False)
+            
+    if fid_fn is not None:
+        fid_fn = _sync_fid_metrics(fid_fn, secs, device="cuda")
+
+        for sec in secs:
+            if eval_type == 'rollout':
+                tag = f'frame{sec}'
+            else:
+                tag = f'{sec}s'
+            metric_logger.meters[f'{dataset_name}_{eval_name}_fid_{tag}'].update(fid_fn[int(sec)].compute().item(), n=1)
 
 def save_metric_to_disk(metric_logger, log_p):
     metric_logger.synchronize_between_processes()
     if not dist.is_main_process():
         return
-    log_stats = {
-        k: meter.count if k == "total_pairs" else (float(meter.global_avg) if meter.count else None)
-        for k, meter in metric_logger.meters.items()
-    }
-    with open(log_p, 'w', encoding="utf-8") as json_file:
+    log_stats = {k: float(meter.global_avg) for k, meter in metric_logger.meters.items()}
+    with open(log_p, 'w') as json_file:
         json.dump(log_stats, json_file, indent=4)
 
 def main(args):
@@ -387,7 +393,6 @@ def main(args):
     dreamsim_fn = get_loss_fn('dreamsim', secs, device)
     dino_fn = get_loss_fn('dino', secs, device)
     depth_fn = get_loss_fn('depth', secs, device)
-    loss_fns = (lpips_fn, dreamsim_fn, None, dino_fn, depth_fn)
 
     for dataset_name in dataset_names:
         gt_dataset_dir = os.path.join(args.gt_dir, dataset_name)
@@ -403,16 +408,20 @@ def main(args):
                     gt_dataset_rollout_dir = os.path.join(gt_dataset_dir, eval_name)
                     exp_dataset_rollout_dir = os.path.join(exp_dataset_dir, eval_name)
                     
+                    # FID needs separate instance per sec usually if using torchmetrics accum style
+                    rollout_fid_fn = get_loss_fn('fid', secs, device)
+                    rollout_loss_fns = (lpips_fn, dreamsim_fn, rollout_fid_fn, dino_fn, depth_fn)
+                    
                     with torch.no_grad():
-                        evaluate(args, dataset_name, 'rollout', metric_logger, loss_fns,
+                        evaluate(args, dataset_name, 'rollout', metric_logger, rollout_loss_fns, 
                                  gt_dataset_rollout_dir, exp_dataset_rollout_dir, secs, rollout_fps)
                     
                     output_fn = os.path.join(args.exp_dir, f'{dataset_name}_{eval_name}.json')
                     save_metric_to_disk(metric_logger, output_fn)
                 except Exception as e:
                     print(f"Error in rollout eval: {e}")
+                    import traceback
                     traceback.print_exc()
-                    raise
 
         if 'time' in args.eval_types:
             try:
@@ -421,17 +430,20 @@ def main(args):
                 eval_name = 'time'
                 gt_dataset_time_dir = os.path.join(gt_dataset_dir, eval_name)
                 exp_dataset_time_dir = os.path.join(exp_dataset_dir, eval_name)
-
+                
+                time_fid_fn = get_loss_fn('fid', secs, device)
+                time_loss_fns = (lpips_fn, dreamsim_fn, time_fid_fn, dino_fn, depth_fn)
+                
                 with torch.no_grad():
-                    evaluate(args, dataset_name, eval_name, metric_logger, loss_fns,
+                    evaluate(args, dataset_name, eval_name, metric_logger, time_loss_fns, 
                              gt_dataset_time_dir, exp_dataset_time_dir, secs, None)
                 
                 output_fn = os.path.join(args.exp_dir, f'{dataset_name}_{eval_name}.json')
                 save_metric_to_disk(metric_logger, output_fn)
             except Exception as e:
                 print(f"Error in time eval: {e}")
+                import traceback
                 traceback.print_exc()
-                raise
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -449,7 +461,6 @@ if __name__ == "__main__":
     parser.add_argument("--match_mode", type=str, default="auto", help="GT/PRED matching strategy: strict|intersection|auto")
     parser.add_argument("--max_trajs", type=int, default=0, help="Max number of trajectories to evaluate (0 means no limit)")
     parser.add_argument("--rollout_last_idx", type=int, default=63, help="In rollout mode, last frame idx to evaluate (e.g., 63), default 63")
-    parser.add_argument("--rollout_eval_stride", type=int, default=4, help="Frame stride for rollout evaluation (e.g., 8 = every 2s at 4fps)")
     
     args = parser.parse_args()
     

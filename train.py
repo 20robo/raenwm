@@ -29,7 +29,6 @@ import argparse
 import logging
 import math
 import random
-import warnings
 import matplotlib.pyplot as plt 
 import yaml
 import wandb
@@ -134,56 +133,6 @@ def update_ema(ema_model, model, decay=0.9999):
     for name, param in model_params.items():
         name = name.replace('_orig_mod.', '')
         ema_params[name].mul_(decay).add_(param.data, alpha=1 - decay)
-
-
-def step_optimizer_if_finite(loss, model, ema, opt, scheduler, clip_val, device, logger):
-    """Update optimizer, EMA and scheduler only if every rank has finite loss and gradients."""
-    finite = torch.isfinite(loss.detach()).all()
-    if clip_val and clip_val > 0:
-        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=clip_val)
-        finite &= torch.isfinite(grad_norm).all().to(finite.device)
-    else:
-        for parameter in model.parameters():
-            if parameter.grad is not None:
-                finite &= torch.isfinite(parameter.grad).all()
-
-    finite_flag = finite.to(device=device, dtype=torch.int32)
-    if dist.is_initialized():
-        dist.all_reduce(finite_flag, op=dist.ReduceOp.MIN)
-    if finite_flag.item() != 1:
-        opt.zero_grad(set_to_none=True)
-        logger.warning("Skipping optimizer step due to non-finite loss or gradients on at least one rank")
-        return False
-
-    opt.step()
-    update_ema(ema, model.module)
-    scheduler.step()
-    return True
-
-
-def restore_scheduler_state(opt, scheduler, train_steps, override_lr_on_resume, latest_checkpoint=None):
-    """Restore the LR that the next optimizer update should use."""
-    if train_steps <= 0:
-        return
-    checkpoint = latest_checkpoint or {}
-    if not override_lr_on_resume and "scheduler" in checkpoint:
-        scheduler.load_state_dict(checkpoint["scheduler"])
-    else:
-        # Recursive schedulers must replay from the base LR, even if the optimizer
-        # was loaded with a checkpoint's already-decayed LR.
-        for group, lr in zip(opt.param_groups, scheduler.base_lrs):
-            group["lr"] = lr
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                message=r"Detected call of `lr_scheduler.step\(\)` before `optimizer.step\(\)`",
-                category=UserWarning,
-            )
-            for _ in range(train_steps):
-                scheduler.step()
-
-    for group, lr in zip(opt.param_groups, scheduler.get_last_lr()):
-        group["lr"] = lr
 
 
 def requires_grad(model, flag=True):
@@ -292,7 +241,7 @@ class BalancedDistributedSampler(TorchSampler):
 
         indices = indices[: self.desired_total_size]
 
-        while len(indices) < self.total_size:
+        if len(indices) < self.total_size:
             indices += indices[: (self.total_size - len(indices))]
 
         indices = indices[self.rank : self.total_size : self.num_replicas]
@@ -400,6 +349,9 @@ def main(args):
         )
     debug_shapes = bool(config.get('debug_shapes', False))
 
+    ema = deepcopy(model).to(device)  # Create an EMA of the model for use after training
+    requires_grad(ema, False)
+    
     # Setup optimizer (we used default Adam betas=(0.9, 0.999) and a constant learning rate of 1e-4 in our paper):
     base_lr = float(config.get('lr', 2e-4))
     betas = tuple(config.get('betas', (0.9, 0.95)))
@@ -428,14 +380,14 @@ def main(args):
         rank=rank,
     )
 
-    scaler = None  # BF16 and FP32 use unscaled gradients.
+    if bfloat_enable:
+        scaler = torch.amp.GradScaler()
 
     # load existing checkpoint
     latest_path = os.path.join(checkpoint_dir, "latest.pth.tar")
     print('Searching for model from ', checkpoint_dir)
     start_epoch = 0
     train_steps = 0
-    latest_checkpoint = {}
     if os.path.isfile(latest_path) or config.get('from_checkpoint', 0):
         if os.path.isfile(latest_path) and config.get('from_checkpoint', 0):
             raise ValueError("Resuming from checkpoint, this might override latest.pth.tar!!")
@@ -448,6 +400,12 @@ def main(args):
             res = model.load_state_dict(model_ckp, strict=True)
             print("Loading model weights", res)
 
+            model_ckp = {k.replace('_orig_mod.', ''):v for k,v in latest_checkpoint['ema'].items()}
+            res = ema.load_state_dict(model_ckp, strict=True)
+            print("Loading EMA model weights", res)
+        else:
+            update_ema(ema, model, decay=0)  # Ensure EMA is initialized with synced weights
+
         if "opt" in latest_checkpoint:
             opt_ckp = {k.replace('_orig_mod.', ''):v for k,v in latest_checkpoint['opt'].items()}
             opt.load_state_dict(opt_ckp)
@@ -456,28 +414,22 @@ def main(args):
             if override_lr_on_resume:
                 for pg in opt.param_groups:
                     pg["lr"] = base_lr
-                    pg["initial_lr"] = base_lr
                 opt.defaults["lr"] = base_lr
                 print(f"Override optimizer lr on resume: lr={base_lr}")
+        
+        if "epoch" in latest_checkpoint:
+            start_epoch = latest_checkpoint['epoch'] + 1
         
         if "train_steps" in latest_checkpoint:
             train_steps = latest_checkpoint["train_steps"]
         
-        if "scaler" in latest_checkpoint and scaler is not None:
+        if "scaler" in latest_checkpoint:
             scaler.load_state_dict(latest_checkpoint["scaler"])
         
     # ~40% speedup but might leads to worse performance depending on pytorch version
-    uncompiled_model = model
     if args.torch_compile:
         model = torch.compile(model)
     model = DDP(model, device_ids=[device], find_unused_parameters=True)
-    # DDP has synchronized parameters and buffers from rank 0.
-    ema = deepcopy(uncompiled_model)
-    requires_grad(ema, False)
-    if "ema" in latest_checkpoint:
-        ema_ckp = {k.replace('_orig_mod.', ''): v for k, v in latest_checkpoint["ema"].items()}
-        res = ema.load_state_dict(ema_ckp, strict=True)
-        print("Loading EMA model weights", res)
     try:
         if debug_shapes:
             (model.module if hasattr(model, "module") else model).debug_shapes = True
@@ -529,7 +481,6 @@ def main(args):
                     else:
                         len_traj_pred=config["len_traj_pred"]
 
-                    near_future_goal_trick = bool(config.get("near_future_goal_trick", False)) and data_split_type == "train"
                     dataset = TrainingDataset(
                         data_folder=data_config["data_folder"],
                         data_split_folder=data_config[data_split_type],
@@ -544,7 +495,6 @@ def main(args):
                         transform=transform,
                         predefined_index=None,
                         traj_stride=1,
-                        near_future_goal_trick=near_future_goal_trick,
                     )
                     if data_split_type == "train":
                         train_datasets.append(dataset)
@@ -589,18 +539,9 @@ def main(args):
         num_workers=config['num_workers'],
         pin_memory=True,
         drop_last=True,
-        persistent_workers=(config['num_workers'] > 0)
+        persistent_workers=True
     )
     logger.info(f"Dataset contains {len(train_dataset):,} images")
-
-    resume_step_in_epoch = 0
-    if "epoch" in latest_checkpoint:
-        start_epoch = latest_checkpoint["epoch"]
-        step_in_epoch = max(0, int(latest_checkpoint.get("step_in_epoch", 0)))
-        if latest_checkpoint.get("epoch_completed", True) or step_in_epoch >= len(loader):
-            start_epoch += 1
-        else:
-            resume_step_in_epoch = step_in_epoch
 
     total_steps = args.epochs * len(loader)
     final_lr = float(config.get('final_lr', 2e-5))
@@ -618,9 +559,27 @@ def main(args):
     else:
         raise ValueError(f"Unknown lr_schedule={lr_schedule}. Use 'linear' or 'cosine'.")
     
-    restore_scheduler_state(opt, scheduler, train_steps, override_lr_on_resume, latest_checkpoint)
     if train_steps > 0:
-        logger.info(f"Scheduler resumed at step {scheduler.last_epoch}, current lr: {scheduler.get_last_lr()[0]:.6f}")
+        if override_lr_on_resume:
+            scheduler.step(max(int(train_steps) - 1, 0))
+            logger.info(
+                f"Scheduler re-derived from config at resumed step={train_steps}, current lr: {scheduler.get_last_lr()[0]:.6f}"
+            )
+        else:
+            if os.path.isfile(latest_path) or config.get('from_checkpoint', 0):
+                latest_path = latest_path if os.path.isfile(latest_path) else config.get('from_checkpoint', 0)
+                latest_checkpoint = torch.load(latest_path, map_location=device, weights_only=False)
+                if "scheduler" in latest_checkpoint:
+                    scheduler.load_state_dict(latest_checkpoint["scheduler"])
+                    logger.info(f"Scheduler state restored from checkpoint, current lr: {scheduler.get_last_lr()[0]:.6f}")
+                else:
+                    for _ in range(train_steps):
+                        scheduler.step()
+                    logger.info(f"Scheduler fast-forwarded to step {train_steps}, current lr: {scheduler.get_last_lr()[0]:.6f}")
+            else:
+                for _ in range(train_steps):
+                    scheduler.step()
+                logger.info(f"Scheduler fast-forwarded to step {train_steps}, current lr: {scheduler.get_last_lr()[0]:.6f}")
 
     # Prepare models for training:
     model.train()  # important! This enables embedding dropout for classifier-free guidance
@@ -630,17 +589,13 @@ def main(args):
     log_steps = 0
     running_loss = 0
     start_time = time()
-    clip_val = float(config.get("grad_clip_val", 1.0) or 0.0)
 
     logger.info(f"Training for {args.epochs} epochs...")
-    epoch = start_epoch - 1
     for epoch in range(start_epoch, args.epochs):
         sampler.set_epoch(epoch)
         logger.info(f"Beginning epoch {epoch}...")
 
-        for batch_idx, batch in enumerate(loader):
-            if batch_idx < resume_step_in_epoch:
-                continue
+        for batch in loader:
             if isinstance(batch, (list, tuple)) and len(batch) == 4:
                 x, y, rel_t, context_rel_paths = batch
             else:
@@ -675,9 +630,23 @@ def main(args):
                 loss = transport_terms["loss"].mean()
 
             opt.zero_grad()
-            loss.backward()
-            if not step_optimizer_if_finite(loss, model, ema, opt, scheduler, clip_val, device, logger):
-                continue
+            if not bfloat_enable:
+                loss.backward()
+                clip_val = float(config.get('grad_clip_val', 1.0))
+                if clip_val and clip_val > 0:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=clip_val)
+                opt.step()
+            else:
+                scaler.scale(loss).backward()
+                clip_val = float(config.get('grad_clip_val', 1.0))
+                if clip_val and clip_val > 0:
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=clip_val)
+                scaler.step(opt)
+                scaler.update()
+            
+            update_ema(ema, model.module)
+            scheduler.step()
 
             # Log loss values:
             running_loss += loss.detach().item()
@@ -720,8 +689,8 @@ def main(args):
                 if rank == 0:
                     # Use the new checkpoint saving function
                     checkpoint_path = save_checkpoint_with_step(
-                        model, ema, opt, args, epoch, train_steps, checkpoint_dir, scaler, scheduler,
-                        epoch_completed=(batch_idx + 1 >= len(loader)), step_in_epoch=batch_idx + 1,
+                        model, ema, opt, args, epoch, train_steps, checkpoint_dir, 
+                        scaler if bfloat_enable else None, scheduler
                     )
                     logger.info(f"Saved checkpoint to {checkpoint_path}")
             
@@ -758,15 +727,8 @@ def main(args):
                         'eval/eval_time': eval_time
                     }, step=train_steps)
 
-        resume_step_in_epoch = 0
-
-    model.eval()
-    if rank == 0:
-        final_path = save_checkpoint_with_step(
-            model, ema, opt, args, epoch, train_steps, checkpoint_dir, scaler, scheduler,
-            final=True, epoch_completed=True, step_in_epoch=len(loader),
-        )
-        logger.info(f"Saved final checkpoint to {final_path}")
+    model.eval()  # important! This disables randomized embedding dropout
+    # do any sampling/FID calculation/etc. with ema (or model) in eval mode ...
 
     logger.info("Done!")
     cleanup()
@@ -774,7 +736,6 @@ def main(args):
 
 @torch.no_grad()
 def evaluate(model, rae, transport, sampler_transport, test_dataloaders, rank, batch_size, num_workers, latent_size, device, save_dir, seed, bfloat_enable, num_cond, transport_cfg=None, max_batches=1):
-    logger = logging.getLogger(__name__)
     sampler = DistributedSampler(
         test_dataloaders,
         num_replicas=dist.get_world_size(),
@@ -803,11 +764,7 @@ def evaluate(model, rae, transport, sampler_transport, test_dataloaders, rank, b
         generator=g,
     )
     from dreamsim import dreamsim
-    if rank == 0:
-        eval_model, _ = dreamsim(pretrained=True)
-    dist.barrier()
-    if rank != 0:
-        eval_model, _ = dreamsim(pretrained=True)
+    eval_model, _ = dreamsim(pretrained=True)
     eval_model.eval()
     eval_model = eval_model.to(device)
     score = torch.tensor(0.).to(device)
@@ -839,7 +796,7 @@ def evaluate(model, rae, transport, sampler_transport, test_dataloaders, rank, b
             x_pix = x_flat * 0.5 + 0.5
             x_latent = rae.encode(x_pix)
             x_latent = x_latent.unflatten(0, (B, T))
-            init = torch.randn(B_flat, rae.latent_dim, latent_size, latent_size, device=device)
+            init = torch.randn(B_flat, 768, latent_size, latent_size, device=device)
             cfg = transport.time_dist_type
             try:
                 with open("config/eval_config.yaml", "r") as f:
@@ -873,20 +830,12 @@ def evaluate(model, rae, transport, sampler_transport, test_dataloaders, rank, b
             samples_latent = xs[-1]
             xs = None
             
-            non_finite = ~torch.isfinite(samples_latent)
-            bad_samples = non_finite.flatten(1).any(dim=1)
-            has_bad_samples = bool(bad_samples.any())
-            if has_bad_samples:
-                logger.warning(
-                    "Eval batch %d on rank %d has %d non-finite latent values (%d NaN) in %d/%d samples",
-                    batch_idx, rank, non_finite.sum().item(), torch.isnan(samples_latent).sum().item(),
-                    bad_samples.sum().item(), B_flat,
-                )
-                samples_latent = samples_latent.masked_fill(non_finite, 0)
             samples = rae.decode(samples_latent).float()
             samples = torch.nan_to_num(samples)
             samples = samples.clamp(0,1)
             
+            x_cond_pixels = rae.decode(x_cond.flatten(0, 1)).float()
+            x_cond_pixels = torch.nan_to_num(x_cond_pixels).clamp(0,1).unflatten(0, (B_flat, num_cond))
             x_pix_full = x_pix.unflatten(0, (B, T))
             x_cond_raw_pixels = x_pix_full[:, :num_cond].unsqueeze(1).expand(B, num_goals, num_cond, *x_pix_full.shape[2:]).flatten(0, 1)
             if T - num_cond > 0:
@@ -894,9 +843,8 @@ def evaluate(model, rae, transport, sampler_transport, test_dataloaders, rank, b
             else:
                 x_start_raw_pixels = x_pix_full[:, -1]
             
-            if has_bad_samples:
-                fallback = rae.decode(x_cond[bad_samples, -1]).float()
-                samples[bad_samples] = torch.nan_to_num(fallback).clamp(0, 1)
+            if not torch.isfinite(samples_latent).all():
+                samples = x_cond_pixels[:, -1]
             if T - num_cond > 0:
                 x_start_latent = x_latent[:, num_cond:].flatten(0, 1)
                 x_start_pixels = rae.decode(x_start_latent).float()
@@ -943,18 +891,13 @@ def evaluate(model, rae, transport, sampler_transport, test_dataloaders, rank, b
         pass
     return sim_score
 
-def save_checkpoint_with_step(
-    model, ema, opt, args, epoch, train_steps, checkpoint_dir, scaler=None, scheduler=None, *,
-    final=False, epoch_completed: bool = False, step_in_epoch: int = 0,
-):
+def save_checkpoint_with_step(model, ema, opt, args, epoch, train_steps, checkpoint_dir, scaler=None, scheduler=None):
     checkpoint = {
         "model": model.module.state_dict(),
         "ema": ema.state_dict(),
         "opt": opt.state_dict(),
         "args": args,
         "epoch": epoch,
-        "epoch_completed": epoch_completed,
-        "step_in_epoch": step_in_epoch,
         "train_steps": train_steps,
     }
     
@@ -964,8 +907,7 @@ def save_checkpoint_with_step(
     if scheduler is not None:
         checkpoint["scheduler"] = scheduler.state_dict()
     
-    filename = "final.pth.tar" if final else f"checkpoint_step_{train_steps}.pth.tar"
-    step_checkpoint_path = os.path.join(checkpoint_dir, filename)
+    step_checkpoint_path = f"{checkpoint_dir}/checkpoint_step_{train_steps}.pth.tar"
     torch.save(checkpoint, step_checkpoint_path)
     latest_checkpoint_path = f"{checkpoint_dir}/latest.pth.tar"
     torch.save(checkpoint, latest_checkpoint_path)

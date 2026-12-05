@@ -94,8 +94,6 @@ class ode:
         time_dist_shift,
     ):
         assert t0 < t1, "ODE sampler has to be in forward time"
-        if num_steps < 1:
-            raise ValueError(f"num_steps must be positive, got {num_steps}")
 
         self.drift = drift
         # self.t = th.linspace(t0, t1, num_steps)
@@ -105,7 +103,7 @@ class ode:
         self.rtol = rtol
         self.sampler_type = sampler_type
 
-    def sample(self, x, model, *, return_final_only: bool = False, **model_kwargs):
+    def sample(self, x, model, **model_kwargs) -> tuple[th.Tensor]:
         
         device = x[0].device if isinstance(x, tuple) else x.device
         def _fn(t, x):
@@ -114,27 +112,6 @@ class ode:
             return model_output
 
         t = self.t.to(device)
-        if return_final_only and self.sampler_type == "euler":
-            if isinstance(x, tuple):
-                # Match torchdiffeq's shared state dtype for tuple inputs.
-                output_dtype = x[0].dtype
-                for part in x[1:]:
-                    output_dtype = th.promote_types(output_dtype, part.dtype)
-                x = tuple(part.to(output_dtype) for part in x)
-                for t_curr, t_next in zip(t[:-1], t[1:]):
-                    dx = _fn(t_curr.to(x[0].real.dtype), x)
-                    drift_dtype = dx[0].dtype
-                    for part in dx[1:]:
-                        drift_dtype = th.promote_types(drift_dtype, part.dtype)
-                    x = tuple(part + (t_next - t_curr) * change.to(drift_dtype) for part, change in zip(x, dx))
-                return [tuple(part.to(output_dtype) for part in x)]
-
-            output_dtype = x.dtype
-            for t_curr, t_next in zip(t[:-1], t[1:]):
-                # torchdiffeq passes model time in the current state's dtype.
-                x = x + (t_next - t_curr) * _fn(t_curr.to(x.real.dtype), x)
-            return [x.to(output_dtype)]
-
         atol = [self.atol] * len(x) if isinstance(x, tuple) else [self.atol]
         rtol = [self.rtol] * len(x) if isinstance(x, tuple) else [self.rtol]
         samples = odeint(
@@ -145,8 +122,4 @@ class ode:
             atol=atol,
             rtol=rtol
         )
-        if return_final_only:
-            if isinstance(samples, tuple):
-                return [tuple(trajectory[-1].clone() for trajectory in samples)]
-            return [samples[-1].clone()]
         return samples

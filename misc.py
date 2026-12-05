@@ -43,7 +43,6 @@ def log_viz_single(dataset_name, obs_image, goal_image, preds, deltas, loss, min
 
     # Save the plot array as a PNG file locally
     plt.savefig(output_dir, format='png', dpi=300, bbox_inches='tight')
-    plt.close()
 
 def plot_images_and_actions(dataset_name, curr_viz_obs_image, curr_viz_goal_image, curr_viz_pred_actions, curr_viz_actions, min_idx, loss):
     spacing = data_config[dataset_name]['metric_waypoint_spacing']
@@ -178,21 +177,15 @@ def to_local_coords(
 
     return (positions - curr_pos).dot(rotmat)
 
-def wrap_yaw(yaw):
-    wrapped = torch.atan2(torch.sin(yaw), torch.cos(yaw))
-    return torch.where(wrapped >= torch.pi, -torch.pi, wrapped)
-
-
 def calculate_delta_yaw(unnorm_actions):
-    xy = unnorm_actions[..., :2]
-    x, y = xy.unbind(dim=-1)
-    moving = torch.linalg.vector_norm(xy, dim=-1) >= 1e-6
-    steps = torch.arange(1, x.shape[-1] + 1, device=x.device)
-    last_moving_step = torch.where(moving, steps, 0).cummax(dim=-1).values
-    initial_yaw = x.new_zeros((*x.shape[:-1], 1))
-    yaws = torch.cat((initial_yaw, torch.atan2(y, x)), dim=-1)
-    yaws = yaws.gather(-1, last_moving_step)
-    return wrap_yaw(yaws.diff(dim=-1, prepend=initial_yaw)).unsqueeze(-1)
+    x = unnorm_actions[..., 0]
+    y = unnorm_actions[..., 1]
+
+    yaw = torch.atan2(y, x).unsqueeze(-1)
+    delta_yaw = torch.cat((torch.zeros(yaw.shape[0], 1, yaw.shape[2]).to(yaw.device), yaw), dim=1)
+    delta_yaw = delta_yaw[:, 1:, :] - delta_yaw[:, :-1, :]
+
+    return delta_yaw
 
 def save_planning_pred(dataset_save_output_dir, B, idxs, obs_image, goal_image, preds, deltas, loss, gt_actions, plan_iter=0):
     for batch_idx, idx in enumerate(idxs.flatten()):
@@ -201,12 +194,12 @@ def save_planning_pred(dataset_save_output_dir, B, idxs, obs_image, goal_image, 
         os.makedirs(sample_folder, exist_ok=True)
 
         preds_save = {
-            'obs_image': obs_image[batch_idx].detach().cpu().clone(),
-            'goal_image': goal_image[batch_idx].detach().cpu().clone(),
-            'nwm_preds': preds[batch_idx].detach().cpu().clone(),
-            'deltas': deltas[batch_idx].detach().cpu().clone(),
-            'loss': loss[batch_idx].detach().cpu().clone(),
-            'gt_actions': gt_actions[batch_idx].detach().cpu().clone(),
+            'obs_image': obs_image[batch_idx],
+            'goal_image': goal_image[batch_idx],
+            'nwm_preds': preds[batch_idx],
+            'deltas': deltas[batch_idx],
+            'loss': loss[batch_idx],
+            'gt_actions': gt_actions[batch_idx],
         }
         preds_file = os.path.join(sample_folder, f"preds_{plan_iter}.pth")
         torch.save(preds_save, preds_file)
