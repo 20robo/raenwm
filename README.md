@@ -141,7 +141,7 @@ To evaluate planning performance using CEM, simply run the provided planning scr
 
 ```bash
 # Usage: bash run_plan.sh [DATASET] [curve | line] [CKPT_PATH]
-bash run_plan.sh sacson curve path/to/checkpoints/checkpoint.pth.tar
+bash run_plan.sh sacson line path/to/checkpoints/checkpoint.pth.tar
 ```
 
 ## 🔬 Probe Experiment
